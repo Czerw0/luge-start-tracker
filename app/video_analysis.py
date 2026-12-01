@@ -7,18 +7,17 @@ import cv2
 import numpy as np
 import pandas as pd
 
-PINK =[(np.array([159, 100, 100]), np.array([179, 255, 255]))]
+PINK = [(np.array([159, 100, 100]), np.array([179, 255, 255]))]
 GREEN = [(np.array([30, 60, 60]), np.array([90, 255, 255]))]
 
 MIN_AREA = 150
-KERNEL = 30   
-PROC_WIDTH = 640      # colour detection runs on a frame scaled to this width (speed); results are scaled back to full-res px
-MAX_LOST_FRAMES = 10  
-PROCESS_NOISE = (1, 1, 25, 25) # 1 - 1 px/frame, 25 px/frame^2
+KERNEL = 30
+PROC_WIDTH = 640      # colour detection runs on a frame scaled to this width
+MAX_LOST_FRAMES = 10
+PROCESS_NOISE = (1, 1, 25, 25)   # Kalman: position 1 px/frame, velocity 25 px/frame
 MEASUREMENT_NOISE = 9
 
-# Sled leaving the frame (tested on the saved recordings): the distance between the two markers
-# varies ~1 % at rest and up to ±11 % while the sled moves (perspective). When the sled leaves,
+# the distance between the two markers varies ~1 % at rest and up to ±11 % while the sled moves. When the sled leaves,
 # a marker is lost or the tracker jumps to background objects.
 REST_S = 2.0           # first seconds of a recording: sled at rest, reference distance
 EXIT_TOLERANCE = 0.2   # a frame is invalid if a marker is missing or the distance is >20 % off the reference
@@ -29,16 +28,13 @@ Detection = namedtuple("Detection", "cx cy area bbox")
 
 
 def valid_frames(df):
-    """Frames where the tracking can be trusted: both markers found and their distance within
-    EXIT_TOLERANCE of the distance at rest (median of the first REST_S seconds)."""
     d = df["distance"]
     rest = d[df["t"] < df["t"].iloc[0] + REST_S].median()
     return d.notna() & ((d - rest).abs() <= EXIT_TOLERANCE * rest)
 
 
 def exit_time(df):
-    """Time when the sled has left the frame: the first invalid frame (see valid_frames) after which
-    no valid frame follows for at least EXIT_TIME_S. None if the sled stays in view."""
+    # First invalid frame with no valid frame in the next EXIT_TIME_S; None if the sled stays in view
     t = df["t"].to_numpy()
     valid = valid_frames(df).to_numpy()
     good_t = np.append(t[valid], np.inf)
@@ -48,12 +44,7 @@ def exit_time(df):
 
 
 def load_tracking(path):
-    """Read a tracking.csv and end the video signals where the sled leaves the frame.
-
-    From exit_time() on every column except frame and t is NaN, so plots, sync and push detection
-    stop there (the background objects tracked afterwards are noise). All rows are kept, so the
-    per-frame times still match the video.
-    """
+    # From the exit on everything except frame and t is NaN; rows are kept so frame times still match the video
     df = pd.read_csv(path)
     t_exit = exit_time(df)
     if t_exit is not None:
@@ -74,7 +65,6 @@ def new_kalman(x, y):
 
 
 def round_sig(v, digits=3):
-    # Round to significant digits
     if np.isnan(v) or v == 0:
         return v
     return float(round(v, digits - 1 - int(np.floor(np.log10(abs(v))))))
@@ -95,7 +85,6 @@ def search_area(det, frame_shape):
 
 class MarkerTracker:
     def __init__(self, markers=None):
-        # name - HSV ranges
         if markers is None:
             markers = {"GREEN": GREEN, "PINK": PINK}
         self.markers = dict(markers)
@@ -103,7 +92,6 @@ class MarkerTracker:
         self._filt = {}    # name - filtered position, last frame
 
     def color_mask(self, hsv, ranges, scale=1.0):
-        # hsv: already converted (and possibly downscaled) image
         mask = np.zeros(hsv.shape[:2], np.uint8)
         for lower, upper in ranges:
             mask |= cv2.inRange(hsv, lower, upper)
@@ -127,7 +115,6 @@ class MarkerTracker:
         if not contours:
             return None
 
-        # Largest contour, convex hull, area
         hull = cv2.convexHull(max(contours, key=cv2.contourArea)) + (x0, y0)
         area = cv2.contourArea(hull)
         if area < MIN_AREA * scale ** 2:
@@ -140,28 +127,24 @@ class MarkerTracker:
                          (round(bx / scale), round(by / scale), round(bw / scale), round(bh / scale)))
 
     def process_frame(self, frame):
-        # Raw detections {name: Detection or None}; filtered in self._filt
-        # Lost marker: relaxed search around filter prediction
+        # Returns raw detections {name: Detection or None}; Kalman positions go to self._filt
         result = {}
         self._filt = {}
-        # Downscale + HSV once per frame (shared by all markers)
         scale = min(1.0, PROC_WIDTH / frame.shape[1])
         small = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else frame
         hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
         for name, ranges in self.markers.items():
             track = self._tracks.get(name)
             if track:
-                # Predict next position from Kalman filter
                 pred = track["kf"].predict()
                 px, py = int(pred[0, 0]), int(pred[1, 0])
-            # find marker in frame, or if lost, in relaxed search area around predicted position
+            # Not found: search again with a relaxed colour, only around the Kalman prediction
             det = self.find_marker(hsv, ranges, scale=scale)
             if det is None and track:
                 w, h = track["size"]
                 around = Detection(px, py, 0, (px - w // 2, py - h // 2, w, h))
                 det = self.find_marker(hsv, relax(ranges), roi=search_area(around, frame.shape), scale=scale)
 
-            # Update Kalman filter and store filtered position
             state = None
             if det is not None:
                 if track is None:
@@ -176,17 +159,16 @@ class MarkerTracker:
                 if track["lost"] > MAX_LOST_FRAMES:
                     del self._tracks[name]
                 else:
+                    # No measurement: keep the prediction as the new state
                     kf = track["kf"]
                     kf.statePost, kf.errorCovPost = kf.statePre.copy(), kf.errorCovPre.copy()
                     state = kf.statePre
-            # Store filtered position (NaN if lost)
             self._filt[name] = (float(state[0, 0]), float(state[1, 0])) if state is not None else (np.nan, np.nan)
             result[name] = det
         return result
 
     def median_position(self, detections):
-        # Detects a median position beetwen detected markers
-        # Actual position of the sledges if there is any difference in marksers 
+        # Sled position = median of the markers that were found
         found = [d for d in detections.values() if d is not None]
         if not found:
             return np.nan, np.nan
@@ -194,14 +176,13 @@ class MarkerTracker:
                 float(np.median([d[1] for d in found])))
 
     def pair_geometry(self, points):
-            # (distance, mid x, mid y) of first two markers, NaN if missing
-            a, b = (points[n] for n in list(self.markers)[:2])
-            if np.isnan(a[0]) or np.isnan(b[0]):
-                return np.nan, np.nan, np.nan
-            return float(np.hypot(a[0] - b[0], a[1] - b[1])), (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
+        # (distance, mid x, mid y) of the first two markers, NaN if one is missing
+        a, b = (points[n] for n in list(self.markers)[:2])
+        if np.isnan(a[0]) or np.isnan(b[0]):
+            return np.nan, np.nan, np.nan
+        return float(np.hypot(a[0] - b[0], a[1] - b[1])), (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
 
     def track_video(self, video_path, csv_path=None, on_frame=None, stop_event=None):
-        # Track markers in a video file (t = frame / fps), return DataFrame with results
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
             raise IOError(f"Cannot open video: {video_path}")
@@ -211,7 +192,6 @@ class MarkerTracker:
 
     def track_camera(self, camera_index=0, save_path=None, csv_path=None, on_frame=None,
                      stop_event=None):
-        # Track markers in a live camera (t = seconds since start), return DataFrame with results
         cap = cv2.VideoCapture(camera_index)
         if not cap.isOpened():
             raise IOError(f"Cannot open camera {camera_index}")
@@ -223,10 +203,7 @@ class MarkerTracker:
                            on_frame, stop_event)
 
     def _track(self, cap, frame_time, save_path=None, csv_path=None, on_frame=None, stop_event=None):
-        # Frame loop shared by camera and video file: frame_time(i) -> t in s.
-        # Optionally writes the video (save_path) and streams rows to a CSV (csv_path);
-        # on_frame(frame, detections, row) is called after every frame.
-        # Runs until stop_event is set or no frame is left; always releases cap.
+        # Frame loop shared by camera and video file; frame_time(i) -> t in s
         self._tracks.clear()
         writer = None
         csv_file = csv_writer = None
@@ -247,7 +224,6 @@ class MarkerTracker:
                     writer = cv2.VideoWriter(str(save_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
                 if writer is not None:
                     writer.write(frame)
-                # Process frame and store results
                 det = self.process_frame(frame)
                 row = self._row(i, t, det)
                 rows.append(row)
@@ -261,7 +237,6 @@ class MarkerTracker:
                 i += 1
                 if on_frame is not None:
                     on_frame(frame, det, row)
-        # Release resources and return DataFrame
         finally:
             cap.release()
             if writer is not None:
@@ -271,8 +246,6 @@ class MarkerTracker:
         return pd.DataFrame(rows)
 
     def _row(self, i, t, det):
-        # Row per frame: <name>_x/_y centre (px), _x_filt/_y_filt Kalman,
-        # _size area, _w/_h box; distance, mid_*; x, y, x_filt, y_filt marker median
         x, y = self.median_position(det)
         fx, fy = self.median_position({n: Detection(*p, 0, None) for n, p in self._filt.items()
                                        if not np.isnan(p[0])})
@@ -280,15 +253,12 @@ class MarkerTracker:
         dist, mx, my = self.pair_geometry(raw)
         fdist, fmx, fmy = self.pair_geometry(self._filt)
 
-        # Build row dictionary with all values
         row = {"frame": i, "t": t}
         for name, d in det.items():
             row[f"{name}_x"], row[f"{name}_y"] = raw[name]
             row[f"{name}_x_filt"], row[f"{name}_y_filt"] = self._filt[name]
-            # size: 3 significant digits
             row[f"{name}_size"] = round_sig(d.area) if d else np.nan
             row[f"{name}_w"], row[f"{name}_h"] = (round_sig(d.bbox[2]), round_sig(d.bbox[3])) if d else (np.nan, np.nan)
-        # distance: whole px; positions keep decimals
         row.update(distance=np.round(dist), mid_x=mx, mid_y=my,
                    distance_filt=np.round(fdist), mid_x_filt=fmx, mid_y_filt=fmy,
                    x=x, y=y, x_filt=fx, y_filt=fy)
@@ -297,7 +267,7 @@ class MarkerTracker:
     def draw(self, frame, detections):
         out = frame.copy()
         for name, d in detections.items():
-            # GREEN ring = Kalman position
+            # Yellow ring = Kalman position, magenta box + red dot = raw detection
             fx, fy = self._filt.get(name, (np.nan, np.nan))
             if not np.isnan(fx):
                 cv2.circle(out, (int(fx), int(fy)), 10, (0, 255, 255), 2)
@@ -308,7 +278,6 @@ class MarkerTracker:
             cv2.circle(out, (round(cx), round(cy)), 4, (0, 0, 255), -1)
             cv2.putText(out, f"{name} ({cx:.1f},{cy:.1f}) A={area:.0f}", (x, max(y - 8, 12)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-        # Line between centres, midpoint, distance
         raw = {n: (d.cx, d.cy) if d else (np.nan, np.nan) for n, d in detections.items()}
         dist, mx, my = self.pair_geometry(raw)
         if not np.isnan(dist):

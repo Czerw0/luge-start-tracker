@@ -12,9 +12,8 @@ SPEEDS = ("0.1x", "0.25x", "0.5x", "1x")
 
 
 def frame_times(n_frames, fps, tracking=None):
-    # Time of every video frame on the analysis time axis (= tracking.csv "t").
-    # Live recordings have an uneven frame rate, so the per-frame times from tracking.csv
-    # are used when available; frames outside it are extrapolated with the nominal fps.
+    # Live recordings have an uneven frame rate, so the per-frame times from tracking.csv are used;
+    # frames outside it are extrapolated with the nominal fps
     i = np.arange(n_frames)
     if tracking is not None and len(tracking) >= 2 and {"frame", "t"} <= set(tracking.columns):
         frames = tracking["frame"].to_numpy(float)
@@ -27,9 +26,7 @@ def frame_times(n_frames, fps, tracking=None):
 
 
 class VideoPlayer(ttk.Frame):
-    # Frame-accurate player for a saved video: play/pause, step, slider, jump to frame.
-    # on_frame(i, t) is called after every shown frame so the plots can follow.
-
+    # on_frame(i, t) is called after every shown frame so the plots can follow
     def __init__(self, master, on_frame=None):
         super().__init__(master)
         self.on_frame = on_frame
@@ -150,8 +147,6 @@ class VideoPlayer(ttk.Frame):
         self.photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB)))
         self.screen.config(image=self.photo, text="")
 
-    # --- playback: follows the recorded frame times, scaled by the chosen speed ---
-
     def toggle(self):
         self.pause() if self.playing else self.play()
 
@@ -172,6 +167,7 @@ class VideoPlayer(ttk.Frame):
         self.play_button.config(text="Play")
 
     def tick(self):
+        # Playback follows the recorded frame times, scaled by the chosen speed
         if not self.playing or self.cap is None:
             return
         speed = float(self.speed.get().rstrip("x"))

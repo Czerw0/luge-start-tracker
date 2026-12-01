@@ -1,5 +1,3 @@
-"""Live IMU panel for the GUI: find a Movella DOT, connect, show and plot its data live."""
-
 import threading
 import time
 import tkinter as tk
@@ -27,17 +25,6 @@ REST_ACC = 0.5        # m/s²
 
 
 class ImuPanel(ttk.Frame):
-    """Scan / connect controls, current values and live plots, all in the sensor's own axes:
-    raw acceleration (with gravity), gravity-free acceleration, angular velocity.
-
-    Gravity is removed with the DOT's orientation (correct while the sled tilts). The
-    sensor's own reading of gravity (scale error, e.g. 9.61 instead of 9.81) is learned
-    whenever it rests, and the acceleration is rescaled accordingly.
-
-    All Bluetooth work runs on background threads (DotStreamer, scan thread); this
-    widget only reads their results in poll(), because tkinter must stay on the main thread.
-    """
-
     def __init__(self, master):
         super().__init__(master)
         self.streamer = None
@@ -46,8 +33,7 @@ class ImuPanel(ttk.Frame):
         self.scanning = False
         self.connect_started = None
         self.polls = 0
-        # Last PLOT_SECONDS s: (t_host, ax, ay, az, lx, ly, lz, gx, gy, gz); 60 Hz -> 600 per 10 s
-        # a* = raw acc with gravity, l* = gravity-free acc, g* = angular velocity
+        # (t_host, ax, ay, az, lx, ly, lz, gx, gy, gz): a* with gravity, l* gravity-free, g* angular velocity
         self.buffer = deque(maxlen=PLOT_SECONDS * 120)
         self.g_measured = G   # gravity as this sensor reads it, learned while at rest
         self.recording = None   # raw samples collected between start_ and stop_recording()
@@ -67,19 +53,18 @@ class ImuPanel(ttk.Frame):
         self.values = ttk.Label(controls, text="", font=style.MONO)
         self.values.pack(side="left", padx=15)
 
-        self.fig = Figure(figsize=(12, PLOT_HEIGHT / 100), dpi=100, layout="constrained")   # height = PLOT_HEIGHT
+        self.fig = Figure(figsize=(12, PLOT_HEIGHT / 100), dpi=100, layout="constrained")
         self.ax_acc, self.ax_lin, self.ax_gyro = self.fig.subplots(1, 3)
         self.ax_acc.set_title("Acceleration incl. gravity (m/s²)")
         self.ax_lin.set_title("Acceleration, gravity removed (m/s²)")
         self.ax_gyro.set_title("Angular velocity (rad/s)")
-        self.lines = {}   # "ax".."az", "lx".."lz", "gx".."gz" -> line
+        self.lines = {}
         for ax, prefix in ((self.ax_acc, "a"), (self.ax_lin, "l"), (self.ax_gyro, "g")):
             ax.set_xlabel("t (s)")
             ax.set_xlim(-PLOT_SECONDS, 0)   # seconds before now, also while nothing is connected
             for c, col in AXIS_COLORS.items():
                 self.lines[prefix + c] = ax.plot([], [], color=col, lw=1, label=prefix + c)[0]
             ax.legend(loc="upper left", ncol=3)
-        # Grey note and no y values until the first samples arrive
         self.empty_notes = [ax.text(0.5, 0.5, "no IMU data yet", ha="center", va="center",
                                     transform=ax.transAxes, color=style.MUTED)
                             for ax in (self.ax_acc, self.ax_lin, self.ax_gyro)]
@@ -93,9 +78,7 @@ class ImuPanel(ttk.Frame):
         # Window closed: release the sensor so it can be used again right away
         self.bind("<Destroy>", self.on_destroy)
         self.poll()
-        self.scan()   # look for sensors right away
-
-    # ----------------------------------------------------------------- scanning
+        self.scan()
 
     def scan(self):
         if self.scanning or self.streamer is not None:
@@ -127,7 +110,6 @@ class ImuPanel(ttk.Frame):
             self.sensor_choice.set("")
             self.status.config(text="No DOT found (sensor on? not connected to the phone app?)")
             return
-        # Keep the previously chosen sensor if it is still there, otherwise the closest one
         macs = [s["mac"] for s in result]
         index = macs.index(previous["mac"]) if previous and previous["mac"] in macs else 0
         self.sensor_choice.current(index)
@@ -137,8 +119,6 @@ class ImuPanel(ttk.Frame):
     def selected_sensor(self):
         i = self.sensor_choice.current()
         return self.sensors[i] if 0 <= i < len(self.sensors) else None
-
-    # ----------------------------------------------------------------- connection
 
     def toggle_connect(self):
         if self.streamer is None:
@@ -175,8 +155,6 @@ class ImuPanel(ttk.Frame):
             self.streamer.stop()
             self.streamer = None
 
-    # ----------------------------------------------------------------- live update
-
     def poll(self):
         self.polls += 1
         if self.scan_result is not None:
@@ -196,14 +174,11 @@ class ImuPanel(ttk.Frame):
             self.update_plot()
         self.after(POLL_MS, self.poll)
 
-    # ----------------------------------------------------------------- recording
-
     def start_recording(self):
         # Keep every raw sample from now on (the live buffer only holds the last seconds)
         self.recording = []
 
     def stop_recording(self):
-        # Returns the raw samples (SAMPLE_FIELDS tuples) since start_recording()
         rows, self.recording = self.recording or [], None
         return rows
 
@@ -252,7 +227,7 @@ class ImuPanel(ttk.Frame):
         if not self.buffer:
             return
         data = np.array(self.buffer)
-        t = data[:, 0] - data[-1, 0]     # seconds relative to now (0 = latest sample)
+        t = data[:, 0] - data[-1, 0]     # 0 = latest sample
         keep = t >= -PLOT_SECONDS
         for i, c in enumerate(("ax", "ay", "az", "lx", "ly", "lz", "gx", "gy", "gz"), start=1):
             self.lines[c].set_data(t[keep], data[keep, i])

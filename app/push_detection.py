@@ -1,17 +1,7 @@
-"""Push detection from the video position, synced and checked with the IMU.
-
-Method and tests: notebooks/push_detection.ipynb.
-
-- A push starts where the sled stops at the back and is pushed forward = the back turning point of
-  the video position x, where the forward acceleration peaks.
-- Video and IMU are synced by sliding the IMU position over the video position (correlation).
-- Everything on the video side works in pixels with relative thresholds, so the camera position
-  does not matter. No speed is taken from the video; push strength comes from the IMU only.
-"""
 import numpy as np
 from scipy.signal import butter, filtfilt, find_peaks, savgol_filter
 
-from video_analysis import valid_frames   # one rule for trustworthy frames (also imported from here by dashboard)
+from video_analysis import valid_frames
 
 FS = 60.0              # common sample rate for the sync, Hz
 HIGHPASS_HZ = 0.2      # removes IMU drift / position trend, keeps the movement (~0.4 Hz and faster)
@@ -32,18 +22,10 @@ def _zscore(y):
 
 
 def refine_offset(video, imu_result):
-    """Extra time shift for the IMU so that its position matches the video position.
-
-    video: tracking DataFrame (t, x in px). imu_result: analyse_start result (t, x in m), already on
-    the video time axis via imu_offset_s. Both get the same high-pass (IMU drift out) and a z-score
-    (px vs m out); then the IMU is slid by up to MAX_SHIFT_S and the Pearson r is computed per shift.
-    Only valid video frames are used (see valid_frames).
-
-    The camera can see the sled moving to the right (+x) or to the left (-x). Both are tried; the one
-    with the higher r is the forward direction of the sled in the image.
-    Returns (shift_s, r_without_shift, r_best, direction); positive shift = the IMU must move later,
-    direction = +1 if forward is +x in the image, -1 if forward is -x.
-    """
+    # Slide the IMU position (m) over the video position (px) to find the extra time shift.
+    # High-pass removes the IMU drift, z-score removes the px vs m scale. Both image directions
+    # are tried; the one with the higher r is forward (+1 = +x, -1 = -x).
+    # Returns (shift_s, r_without_shift, r_best, direction); shift > 0 = IMU moves later.
     video = video[valid_frames(video)]
     t = np.arange(max(video.t.min(), imu_result.t.min()), min(video.t.max(), imu_result.t.max()), 1 / FS)
     v = _zscore(_highpass(np.interp(t, video.t, video.x)))
@@ -60,11 +42,7 @@ def refine_offset(video, imu_result):
 
 
 def detect_pushes(t, x):
-    """Times of the pushes: peaks of the (smoothed) position x.
-
-    The peak must stand out by PROMINENCE of the movement range (5th-95th percentile, so single
-    tracking jumps do not set the scale) and be at least MIN_GAP_S after the previous one.
-    """
+    # Movement range from the 5th-95th percentile, so single tracking jumps do not set the scale
     ok = ~np.isnan(x)
     t, x = np.asarray(t)[ok], np.asarray(x)[ok]
     if len(t) < 10:
@@ -77,11 +55,8 @@ def detect_pushes(t, x):
 
 
 def stroke_end(t, x_forward, t_push, max_len_s=1.5):
-    """End of the forward stroke that starts at t_push: furthest forward position in the next max_len_s.
-
-    None if unknown: no frames after the push, or the video signal ends (sled left the frame) while
-    the sled is still moving forward, i.e. the furthest position is the last tracked frame.
-    """
+    # Furthest forward position within max_len_s after the push.
+    # None if the video ends (sled left the frame) while the sled is still moving forward.
     after = (t > t_push) & (t <= t_push + max_len_s)
     if not after.any():
         return None
@@ -92,28 +67,11 @@ def stroke_end(t, x_forward, t_push, max_len_s=1.5):
 
 
 def find_pushes(video, imu_result=None, direction=DEFAULT_DIRECTION):
-    """Pushes of one recording as a list of dicts.
-
-    A push starts at the BACK turning point: the sled stops at the back and is pushed forward; this is
-    where the forward acceleration peaks. With direction = forward direction in the image (+1 = +x,
-    -1 = -x, from refine_offset) the back turning points are the peaks of -direction * x.
-    Without IMU the direction is unknown; the default -1 matches the camera setup of the labelled
-    recordings (pushes at the peaks of x).
-
-    t_video: back turning point in the video (s).
-    t: push time. With IMU (imu_result already synced): the forward-acceleration peak of the IMU close
-        to t_video (-0.3 ... +0.5 s), so the marker sits on the push itself; else t_video.
-    imu_ok: IMU shows a clear forward push there (acceleration peak >= MIN_PUSH_ACC);
-        None without IMU. False = the video peak may be a tracking error.
-    t_end: end of the forward stroke (furthest forward position within 1.5 s); None if the video ends
-        during the stroke (see stroke_end).
-    speed: push strength in m/s = largest forward IMU speed during the stroke (until t_end, or 1.5 s
-        after the push if t_end is None; the IMU stays valid after the sled leaves the frame). The
-        stroke starts at rest, so this is also the speed the push added (delta v). High-passed IMU
-        speed, only a ~1.5 s window so drift stays small. NaN without IMU (no speed from the video).
-    rel: speed in % of the strongest push of the recording. Only confirmed pushes set the 100 %, so
-        a tracking jump cannot become the reference. NaN without IMU.
-    """
+    # A push starts at the BACK turning point of x (sled stops at the back, forward acceleration peaks).
+    # Per push: t_video = turning point; t = IMU acceleration peak near it (else t_video);
+    # imu_ok = IMU peak >= MIN_PUSH_ACC (None without IMU); t_end = end of the forward stroke;
+    # speed = max forward IMU speed during the stroke (NaN without IMU);
+    # rel = speed in % of the strongest push confirmed by the IMU.
     video = video.dropna(subset=["x"])   # detect on all tracked frames, then drop peaks on invalid frames
     t_video = video.t.to_numpy()
     x_forward = direction * video.x.to_numpy()   # grows when the sled moves forward

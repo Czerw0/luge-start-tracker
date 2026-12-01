@@ -18,16 +18,14 @@ from video_player import VideoPlayer
 
 IMU_FILES = ("imu_raw.csv", "imu.csv")
 VIDEO_EXTS = (".mp4", ".mov", ".avi", ".mkv")
-NOISE_WINDOW_S = 0.3   # video noise = raw position minus a Savitzky-Golay smoothing over this window
-JUMP_PX = 50           # residual above this = tracking jump (wrong blob / lost marker); fast real
-                       # motion stays below ~30 px, measured jumps were 100-200 px
-IMU_STILL_S = (0.3, 1.8)   # still window after the IMU start (same as analyse_start's default)
+NOISE_WINDOW_S = 0.3   # video noise = raw position - Savitzky-Golay smoothing
+JUMP_PX = 50           # for detecting jumps in video tracking
+IMU_STILL_S = (0.3, 1.8)   # still window after the IMU start (as the imu requires)
 IMU_LOWPASS_HZ = 15.0      # same low-pass as analyse_start
-MIN_SYNC_R = 0.9   # below this video and IMU do not show the same movement: sync not trusted (good recordings: 0.98-1.0)
+MIN_SYNC_R = 0.9   # below this video and IMU do not show the same movement: sync not trusted
 
 
 def find_analyses(root):
-    # Saved analysis folders (those with a tracking.csv or an IMU file), newest first
     root = Path(root)
     if not root.is_dir():
         return []
@@ -37,30 +35,29 @@ def find_analyses(root):
 
 
 def load_analysis(folder):
-    # Read everything that exists in the folder; missing parts are None
+    # Missing parts of the recording stay None
     folder = Path(folder)
     data = {"folder": folder, "tracking": None, "imu": None, "imu_result": None,
             "imu_info": None, "imu_error": None, "markers": [], "sync": None, "pushes": []}
     if (folder / "tracking.csv").exists():
-        data["tracking"] = load_tracking(folder / "tracking.csv")   # video signals end where the sled leaves the frame
+        data["tracking"] = load_tracking(folder / "tracking.csv")
     meta = json.loads((folder / "meta.json").read_text()) if (folder / "meta.json").exists() else {}
-    offset = meta.get("imu_offset_s") or 0.0   # IMU time 0 on the video time axis
+    offset = meta.get("imu_offset_s") or 0.0   # Convert IMU time to the video timeline.
     for name in IMU_FILES:
         if (folder / name).exists():
             try:
                 data["imu"] = load_imu(folder / name)
-                # The still window is relative to the IMU's own start, so analyse first ...
+                # The still window is relative to the IMU's own start, so analyse before shifting the time
                 data["imu_result"], data["imu_info"] = analyse_start(data["imu"])
-            except Exception as e:   # unknown format, no start found, ...: show what we have
+            except Exception as e:
                 data["imu_error"] = str(e)
-            # ... then move everything onto the video time axis
             if data["imu"] is not None:
                 data["imu"]["t"] += offset
             if data["imu_result"] is not None:
                 data["imu_result"]["t"] += offset
                 data["imu_info"]["t_start"] += offset
             break
-    # Fine sync: slide the IMU position over the video position (see push_detection.refine_offset)
+    # Fine sync: slide the IMU position over the video position (push_detection.refine_offset)
     if data["tracking"] is not None and data["imu_result"] is not None:
         try:
             shift, r0, r, direction = refine_offset(data["tracking"], data["imu_result"])
@@ -70,12 +67,12 @@ def load_analysis(folder):
                 data["imu"]["t"] += shift
                 data["imu_result"]["t"] += shift
                 data["imu_info"]["t_start"] += shift
-        except Exception as e:   # too short / no overlap: keep the computer-clock offset
+        except Exception as e:
             data["imu_error"] = f"sync: {e}"
     if data["tracking"] is not None:
         if data["sync"] and data["sync"]["ok"]:
             data["pushes"] = find_pushes(data["tracking"], data["imu_result"], data["sync"]["direction"])
-        else:   # no IMU or video and IMU do not match: video only, find_pushes' default direction
+        else:
             data["pushes"] = find_pushes(data["tracking"])
     data["video"] = next((p for p in sorted(folder.glob("video.*")) if p.suffix.lower() in VIDEO_EXTS), None)
     if (folder / "markers.json").exists():
@@ -86,7 +83,6 @@ def load_analysis(folder):
 
 
 def summarise(data):
-    # Label -> value text for the KPI cards
     out = {}
     df = data["tracking"]
     if df is not None and len(df):
@@ -120,14 +116,16 @@ def summarise(data):
 
 
 def marker_names(df):
-    # Marker names from the tracking columns, e.g. ["GREEN", "PINK"]
-    return [c[:-len("_x_filt")] for c in df.columns if c.endswith("_x_filt") and c != "mid_x_filt"]
+    # e.g. ["GREEN", "PINK"]; "mid" is the midpoint between them, not a marker
+    names = []
+    for column in df.columns:
+        if column.endswith("_x_filt") and column != "mid_x_filt":
+            names.append(column[:-len("_x_filt")])
+    return names
 
 
 def video_noise(df):
-    # {"GREEN_x": residual, ...}: raw marker position minus a smoothed version (px, NaN where
-    # the marker was not found). What is left is the frame-to-frame jitter of the detection;
-    # very fast real motion leaks in a little, so the still parts give the cleanest value.
+    # Residuals of the raw marker positions minus the Savitzky-Golay smoothing, for each marker and axis.
     t = df["t"].to_numpy(float)
     fps = (len(t) - 1) / (t[-1] - t[0]) if len(t) > 1 and t[-1] > t[0] else 30.0
     window = max(5, int(round(NOISE_WINDOW_S * fps)) | 1)   # odd number of frames
@@ -138,7 +136,7 @@ def video_noise(df):
             found = ~np.isnan(raw)
             residual = np.full_like(raw, np.nan)
             if found.sum() > window:
-                # Bridge short gaps for the filter only; residuals are kept where the marker was seen
+                # Short gaps are bridged for the filter only
                 filled = np.interp(np.arange(len(raw)), np.flatnonzero(found), raw[found])
                 residual[found] = (raw - savgol_filter(filled, window, 2))[found]
             out[f"{name}_{axis}"] = residual
@@ -159,7 +157,6 @@ def imu_filtered(result):
 
 
 def development_values(data):
-    # Label -> value text for the Development tab (diagnostics, not shown in the Analysis tab)
     out = {}
     df = data["tracking"]
     tracked = df["x_filt"].notna() if df is not None and len(df) else None
@@ -198,7 +195,6 @@ def development_values(data):
 
 
 def render_cards(frame, values, columns=8):
-    # Replace the content of `frame` with one compact card per (label, value)
     for child in frame.winfo_children():
         child.destroy()
     for i, (label, value) in enumerate(values.items()):
@@ -210,8 +206,6 @@ def render_cards(frame, values, columns=8):
 
 
 class DevelopmentTab(ttk.Frame):
-    # Diagnostic values for the recording that is open in the Analysis tab
-
     def __init__(self, master):
         super().__init__(master)
         self.title = ttk.Label(self, text="Open a recording in the Analysis tab to see its values here.",
@@ -283,8 +277,6 @@ class DevelopmentTab(ttk.Frame):
 
 
 class Dashboard(ttk.Frame):
-    # Dashboard for one saved analysis: pick a folder, see KPI cards and plots
-
     def __init__(self, master, analyses_dir):
         super().__init__(master)
         self.analyses_dir = Path(analyses_dir)
@@ -302,26 +294,20 @@ class Dashboard(ttk.Frame):
         ttk.Button(controls, text="Open folder...", command=self.browse).pack(side="left", padx=3)
         self.status = ttk.Label(controls, text="", style="Muted.TLabel")
         self.status.pack(side="left", padx=15)
-
-        # Compact strip of key values
         self.cards = ttk.Frame(self)
         self.cards.pack(fill="x", padx=9)
 
-        # Video column (left) and plots (right); the sash between them can be dragged
         body = ttk.PanedWindow(self, orient="horizontal")
         body.pack(fill="both", expand=True, padx=12, pady=(8, 12))
         video_col = ttk.Frame(body)
         body.add(video_col, weight=2)
-        # Above the video: forward direction of the sled in the image
         self.direction_label = tk.Label(video_col, text="", anchor="w", bg=style.BG, fg=style.TEXT,
                                         font=(style.font_family(), 13, "bold"))
         self.direction_label.pack(fill="x", pady=(0, 4))
         self.player = VideoPlayer(video_col, on_frame=self.on_video_frame)
         self.player.pack(fill="both", expand=True)
-        # Below the video: one button per detected push, jumps the video there
         self.push_buttons = ttk.Frame(video_col)
         self.push_buttons.pack(fill="x", pady=(8, 4))
-        # ... and the push list: time, strength (largest forward IMU speed), % of the strongest push
         columns = ("n", "t", "speed", "rel", "imu")
         self.push_table = ttk.Treeview(video_col, columns=columns, show="headings", height=4)
         for col, title, width in (("n", "#", 36), ("t", "t (s)", 70), ("speed", "max speed", 90),
@@ -335,8 +321,6 @@ class Dashboard(ttk.Frame):
 
         self.fig = Figure(figsize=(12, 6), dpi=100)
         self.fig.subplots_adjust(left=0.07, right=0.93, bottom=0.08, top=0.93, wspace=1.3, hspace=0.38)
-        # Top row: marker position with the IMU speed on a second axis (distance between the
-        # markers is in the Development tab), bottom row: IMU
         gs = self.fig.add_gridspec(2, 6)
         self.ax_pos = self.fig.add_subplot(gs[0, 0:6])
         self.ax_pos_v = self.ax_pos.twinx()   # IMU speed (m/s, right axis) over the position (px)
@@ -345,22 +329,16 @@ class Dashboard(ttk.Frame):
         self.ax_gyro = self.fig.add_subplot(gs[1, 4:6])
         self.canvas = FigureCanvasTkAgg(self.fig, master=plots)
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
-        # Current video frame: vertical line on every time plot, redrawn with blitting so it can
-        # follow the playing video (full redraws are far too slow). Pattern from the matplotlib
-        # docs, "Faster rendering by using blitting":
-        # https://matplotlib.org/stable/users/explain/animations/blitting.html
         self.cursors = []
         self.cursor_dot = None
         self.cursor_t = None
         self.background = None
         self.canvas.mpl_connect("draw_event", self.on_draw)
-        # Click on a plot: jump the video to that time
         self.canvas.mpl_connect("button_press_event", self.on_plot_click)
 
         self.refresh()
 
     def refresh(self):
-        # Re-scan analyses/ and load the newest one if nothing is shown yet
         folders = find_analyses(self.analyses_dir)
         self.combo["values"] = [p.name for p in folders]
         if folders and self.data is None:
@@ -388,14 +366,14 @@ class Dashboard(ttk.Frame):
         self.load_video()
         self.show_direction()
         self.show_push_buttons()
-        if self.on_load is not None:   # e.g. the Development tab follows the open recording
+        if self.on_load is not None:
             self.on_load(self.data)
 
     def show_push_table(self):
         self.push_table.delete(*self.push_table.get_children())
         for n, p in enumerate(self.data["pushes"], 1):
             imu = {None: "-", True: "yes", False: "no"}[p["imu_ok"]]
-            has_speed = np.isfinite(p["speed"])   # push strength comes from the IMU only
+            has_speed = np.isfinite(p["speed"])
             self.push_table.insert("", "end", iid=str(n - 1), values=(
                 n, f"{p['t']:.2f}", f"{p['speed']:.2f} m/s" if has_speed else "-",
                 f"{p['rel']:.0f} %" if np.isfinite(p["rel"]) else "-", imu))
@@ -426,7 +404,6 @@ class Dashboard(ttk.Frame):
                 self.ax_pos_v.set_ylabel("IMU speed (m/s)")
             else:
                 self.ax_pos_v.set_yticks([])
-            # One legend for both axes of the combined chart
             h1, l1 = self.ax_pos.get_legend_handles_labels()
             h2, l2 = self.ax_pos_v.get_legend_handles_labels()
             self.ax_pos_v.legend(h1 + h2, l1 + l2, loc="upper left", ncol=3)
@@ -468,7 +445,6 @@ class Dashboard(ttk.Frame):
         else:
             no_data(self.ax_gyro, "Angular velocity (IMU)", "no gyroscope data")
 
-        # Detected pushes: triangles on the position, lines on the IMU acceleration
         for p in d["pushes"]:
             if df is not None:
                 y = np.interp(p["t"], df["t"], df["x_filt"])
@@ -480,21 +456,18 @@ class Dashboard(ttk.Frame):
             if p["imu_ok"] is not None:
                 self.ax_acc.axvline(p["t"], color=style.PUSH, ls="-" if p["imu_ok"] else ":", lw=1)
 
-        # Cursor for the current video frame (animated: drawn only by draw_cursor, not by draw)
+        # animated=True: drawn only by draw_cursor (blitting), not by a normal redraw
         self.background = None
         time_axes = (self.ax_pos, self.ax_imu_v, self.ax_acc, self.ax_gyro)
         self.cursors = [ax.axvline(np.nan, color=style.CURSOR, lw=1.5, animated=True) for ax in time_axes]
         self.cursor_dot = self.ax_pos.plot([], [], "o", color=style.CURSOR, markersize=7, animated=True)[0]
 
-        # User markers as vertical lines on the time plots
         for m in d["markers"]:
             for ax in time_axes:
                 ax.axvline(m["t"], color=style.MARKER, ls=":", lw=1)
             self.ax_pos.annotate(m.get("label", ""), (m["t"], 1), xycoords=("data", "axes fraction"),
                                  rotation=90, va="top", fontsize=8, color=style.MARKER)
         self.canvas.draw_idle()
-
-    # --- video player <-> plots ---
 
     def load_video(self):
         d = self.data
@@ -507,14 +480,12 @@ class Dashboard(ttk.Frame):
             pos = df.set_index("frame")[["x_filt", "y_filt"]]
 
             def overlay(i):
-                # Tracked sled position of this frame, drawn on the video to check the tracking
                 if i not in pos.index or pos.loc[i].isna().any():
                     return None
                 return pos.loc[i, "x_filt"], pos.loc[i, "y_filt"]
         self.player.load(d["video"], tracking=df, overlay=overlay)
 
     def show_direction(self):
-        # Arrow pointing the way the sled moves forward in the video
         sync = self.data["sync"]
         if self.data["tracking"] is None:
             self.direction_label.config(text="")
@@ -541,7 +512,7 @@ class Dashboard(ttk.Frame):
     def jump_to_push(self, n):
         self.player.pause()
         self.player.seek_time(self.data["pushes"][n]["t"])
-        self.push_table.selection_set(str(n))   # highlight the same push in the table
+        self.push_table.selection_set(str(n))
 
     def on_video_frame(self, i, t):
         self.cursor_t = t
@@ -559,7 +530,7 @@ class Dashboard(ttk.Frame):
             self.player.seek_time(self.data["pushes"][int(sel[0])]["t"])
 
     def on_draw(self, event):
-        # Full redraw (new data, resize): keep the plots without cursor as the blit background
+        # Full redraw (new data, resize): keep the plots without the cursor as the blit background
         self.background = self.canvas.copy_from_bbox(self.fig.bbox)
         self.draw_cursor(blit=False)
 
@@ -576,7 +547,7 @@ class Dashboard(ttk.Frame):
         else:
             self.cursor_dot.set_data([], [])
         if blit:
-            if self.background is None:   # plots not drawn yet; on_draw will add the cursor
+            if self.background is None:   # not drawn yet; on_draw adds the cursor
                 return
             self.canvas.restore_region(self.background)
         for artist in self.cursors + [self.cursor_dot]:

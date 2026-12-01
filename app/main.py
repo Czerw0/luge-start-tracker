@@ -1,6 +1,6 @@
 import json
 import threading
-import time # for running the camera in a separate thread
+import time
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
@@ -28,7 +28,6 @@ PLOT_COLORS = style.MARKER_COLORS
 
 
 def format_results(row, names):
-    # Current values as multi-line text for the results panel
     lines = [f"frame {row['frame']}    t = {row['t']:.3f} s", ""]
     for name in names:
         lines += [name,
@@ -71,19 +70,16 @@ class Gui:
         self.tabs = ttk.Notebook(self.window)
         self.tabs.pack(fill="both", expand=True)
 
-        # Measurement tab: synchronised IMU + video signals (must have)
         self.measurement_tab = ttk.Frame(self.tabs)
         self.tabs.add(self.measurement_tab, text="Measurement")
         self.build_measurement_tab()
 
-        # Analysis tab: load saved analyses, video player, pose estimation (optional)
         self.analysis_tab = ttk.Frame(self.tabs)
         self.tabs.add(self.analysis_tab, text="Analysis")
         self.dashboard = Dashboard(self.analysis_tab, ANALYSES_DIR)
         self.dashboard.pack(fill="both", expand=True)
 
-        # Development tab: diagnostics (x/y range, path length, IMU drift) for the
-        # recording that is open in the Analysis tab
+        # Development tab follows the recording open in the Analysis tab
         self.development_tab = DevelopmentTab(self.tabs)
         self.tabs.add(self.development_tab, text="Development")
         self.dashboard.on_load = self.development_tab.show
@@ -94,15 +90,13 @@ class Gui:
                        lambda e: self.dashboard.refresh() if self.tabs.select() == str(self.analysis_tab) else None)
 
         self.poll()
-        self.window.after(300, self.start_preview)   # show the camera right away
+        self.window.after(300, self.start_preview)
 
     def build_measurement_tab(self):
         tab = self.measurement_tab
         tab.columnconfigure(0, weight=1)
-        tab.rowconfigure(1, weight=1)   # video + results get all the free space
-        # row 2 (plots) keeps a fixed height
+        tab.rowconfigure(1, weight=1)   # video + results get all the free space, plots keep a fixed height
 
-        # Top: controls
         controls = ttk.Frame(tab)
         controls.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 8))
         ttk.Label(controls, text="Camera", style="Title.TLabel").pack(side="left")
@@ -117,7 +111,6 @@ class Gui:
         self.status = ttk.Label(controls, text="Ready", style="Muted.TLabel")
         self.status.pack(side="left", padx=15)
 
-        # Middle: video on the left, current results on the right
         self.middle = ttk.Frame(tab)
         self.middle.grid(row=1, column=0, sticky="nsew", padx=12)
         self.middle.pack_propagate(False)   # size comes from the grid, not from the image
@@ -130,7 +123,6 @@ class Gui:
                                  anchor="center", justify="center")
         self.preview.pack(side="left", fill="both", expand=True)
 
-        # Bottom: plots of the last PLOT_SECONDS seconds
         self.fig = Figure(figsize=(12, PLOT_HEIGHT / 100), dpi=100)   # fixed layout: constrained layout is slow to redraw
         self.ax_x, self.ax_y, self.ax_d = self.fig.subplots(1, 3)
         self.fig.subplots_adjust(left=0.05, right=0.99, bottom=0.2, top=0.86, wspace=0.18)
@@ -138,13 +130,12 @@ class Gui:
         self.ax_y.set_title("Marker y (px)")
         self.ax_y.invert_yaxis()   # image y grows downwards
         self.ax_d.set_title("Distance between markers (px)")
-        # Grey note shown while there is nothing to plot yet
         self.empty_notes = {ax: ax.text(0.5, 0.5, "no data yet", ha="center", va="center",
                                         transform=ax.transAxes, color=style.MUTED)
                             for ax in (self.ax_x, self.ax_y, self.ax_d)}
         for ax in (self.ax_x, self.ax_y, self.ax_d):
             ax.set_xlabel("t (s)")
-        self.lines = {}   # (plot key, column) -> matplotlib line
+        self.lines = {}   # tracking.csv column -> matplotlib line
         for name in ("GREEN", "PINK"):
             c = PLOT_COLORS.get(name, name)
             for key, ax in (("x", self.ax_x), ("y", self.ax_y)):
@@ -158,7 +149,6 @@ class Gui:
         self.canvas.get_tk_widget().config(height=PLOT_HEIGHT)
         self.canvas.get_tk_widget().grid(row=2, column=0, sticky="ew", padx=12, pady=12)
 
-        # Bottom: live Movella DOT IMU (scan, connect, values, plot)
         self.imu_panel = ImuPanel(tab)
         self.imu_panel.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 12))
 
@@ -169,7 +159,7 @@ class Gui:
         self.thread.start()
 
     def stop_thread(self):
-        # Stop whatever the worker is doing and wait until the camera is released
+        # Wait until the camera is released, so the next thread can open it
         self.stop_event.set()
         if self.thread is not None:
             self.thread.join(timeout=3)
@@ -181,7 +171,7 @@ class Gui:
             return None
 
     def start_preview(self, keep_data=False):
-        # Live camera view + tracking values, nothing is saved
+        # Live camera view, nothing is saved
         camera = self.camera_index()
         if camera is None:
             return
@@ -194,13 +184,12 @@ class Gui:
         self.status.config(text="Preview (not recording)")
 
     def on_camera_change(self):
-        # Spinbox changed: only switch cameras while previewing
+        # Only switch cameras while not recording
         if self.mode == "preview" or self.mode == "idle":
             self.stop_thread()
             self.start_preview()
 
     def reset_data(self):
-        # Back to the starting point: no values, empty plots
         self.latest_frame = None
         self.latest_row = None
         self.rows = []
@@ -212,7 +201,7 @@ class Gui:
         if camera is None:
             messagebox.showerror("Luge Start Tracker", "Camera must be a number.")
             return
-        if not self.imu_panel.is_connected():   # every analysis needs video + IMU
+        if not self.imu_panel.is_connected():
             messagebox.showerror("Luge Start Tracker",
                                  "The IMU is not connected. Scan for the Movella DOT, connect it, "
                                  "then start the analysis.")
@@ -223,7 +212,7 @@ class Gui:
         self.tracker = MarkerTracker()
         self.frozen = False
         self.mode = "recording"
-        self.imu_panel.start_recording()   # IMU samples are saved with the video when stopping
+        self.imu_panel.start_recording()
         self.run_thread(self.worker, camera)
         self.start_button.config(state="disabled")
         self.stop_button.config(state="normal")
@@ -241,7 +230,6 @@ class Gui:
             self.error = str(e)
 
     def worker(self, camera):
-        # Records video + tracking.csv into the analysis folder
         try:
             self.tracker.track_camera(camera, save_path=self.folder / "video.mp4",
                                       csv_path=self.folder / "tracking.csv",
@@ -263,7 +251,7 @@ class Gui:
             del self.rows[:-PREVIEW_ROWS]   # rolling buffer, preview data is not kept
 
     def poll(self):
-        # Refresh preview, results and plots (runs for the whole life of the window)
+        # Runs every 10 ms for the whole life of the window
         self.polls += 1
         frame = self.latest_frame
         if frame is not None and frame is not self.shown_frame:   # only redraw new frames
@@ -301,7 +289,7 @@ class Gui:
         self.window.after(10, self.poll)
 
     def save_imu_recording(self, samples):
-        # imu_raw.csv + meta.json next to the video; returns text for the status line
+        # Returns text for the status line
         if not samples:
             return " (no IMU data: sensor not connected)"
         imu = samples_to_dataframe(samples)
@@ -321,7 +309,6 @@ class Gui:
         return f" + {len(imu)} IMU samples"
 
     def show(self, frame):
-        # Scale to the largest size that fits next to the results panel
         h, w = frame.shape[:2]
         avail_w = self.middle.winfo_width() - style.px(RESULTS_WIDTH)
         avail_h = self.middle.winfo_height()

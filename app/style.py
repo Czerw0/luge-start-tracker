@@ -1,9 +1,3 @@
-"""Look of the app in one place: colours, fonts, the ttk theme and the matplotlib plot style.
-
-Clean light style built on tkinter's own "clam" theme (no extra packages). Call apply_theme(root)
-once, right after creating the Tk window and before any plot is created, so every tab and every
-matplotlib figure uses the same look.
-"""
 import ctypes
 import sys
 from tkinter import font as tkfont, ttk
@@ -39,12 +33,8 @@ SCALE = 1.0              # screen scaling (1.25 at 125 % in Windows), set by app
 
 
 def enable_sharp_rendering():
-    """Windows: draw at the screen's real resolution. Call before creating the Tk window.
-
-    Without this, Windows renders the app at 96 dpi and stretches it to the display scaling
-    (e.g. 125 %), which makes text and plots blurry. Fonts are in points, so they keep their size;
-    sizes given in pixels are scaled with px(). Other platforms handle this themselves.
-    """
+    # Without this Windows renders at 96 dpi and stretches to the display scaling (blurry).
+    # Call before creating the Tk window; pixel sizes are then scaled with px().
     if sys.platform == "win32":
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(1)   # system DPI aware
@@ -53,17 +43,15 @@ def enable_sharp_rendering():
 
 
 def px(value):
-    """A size in pixels at 100 % scaling -> pixels on this screen."""
+    # Pixels at 100 % scaling -> pixels on this screen
     return round(value * SCALE)
 
 
 def font_family():
-    # The platform's UI font (Segoe UI on Windows, the system font on macOS)
     return tkfont.nametofont("TkDefaultFont").actual("family")
 
 
 def apply_theme(root):
-    """Style all ttk widgets of this Tk root and set the matplotlib defaults."""
     global SCALE
     if sys.platform == "win32":
         SCALE = max(1.0, root.winfo_fpixels("1i") / 96)   # 96 dpi = 100 % in Windows
@@ -130,7 +118,6 @@ def apply_theme(root):
 
 
 def apply_plot_style():
-    """matplotlib defaults for every figure: light, no top/right frame, muted axes, our colours."""
     mpl.rcParams.update({
         "font.family": "sans-serif",
         "font.sans-serif": ["Segoe UI", "Helvetica Neue", "Arial", "DejaVu Sans"],
@@ -165,7 +152,6 @@ def apply_plot_style():
 
 
 def no_data(ax, title, text="no data"):
-    """Empty plot with a title and a grey note in the middle."""
     ax.set_title(title)
     ax.set_xticks([])
     ax.set_yticks([])
